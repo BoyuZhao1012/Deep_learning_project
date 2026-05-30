@@ -1,0 +1,26 @@
+# Data files (too large for GitHub)
+A股数据/
+cache/
+checkpoints/
+predictions/
+results/
+*.parquet
+*.csv
+
+# Python
+__pycache__/
+*.pyc
+
+# LaTeX auxiliary
+*.aux
+*.log
+*.out
+*.synctex.gz
+*.toc
+
+# Saved models backup
+saved_models/
+
+# IDE
+.vscode/
+.idea/

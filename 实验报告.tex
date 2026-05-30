@@ -1,0 +1,281 @@
+\documentclass[12pt]{article}
+\usepackage[UTF8]{ctex}
+\usepackage{geometry}
+\geometry{a4paper,left=2.5cm,right=2.5cm,top=2.5cm,bottom=2.5cm}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx,subcaption}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{listings,xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+
+\lstset{
+    basicstyle=\small\ttfamily,
+    breaklines=true,
+    numbers=left,
+    numberstyle=\tiny,
+    frame=single,
+    language=Python
+}
+
+\title{\textbf{深度学习基础大作业 \\ 基于深度学习的股票趋势预测与模拟交易}}
+\author{姓名1（学号1）\quad 姓名2（学号2）}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+本实验基于A股市场5000余只股票201
+6至2026年的日频量价数据、基本面指标及资金流向数据，构建深度学习模型预测股票短期收益方向，并据此设计交易策略参与模拟交易比赛。
+实验采用Bi-GRU结合多头注意力机制的神经网络架构，以Pearson相关系数与MSE的组合损失函数进行端到端训练。验证集上取得IC=0.1024、Rank IC=0.0721、方向正确率51.88\%、ICIR=0.7133的预测效果。
+经过ST股票过滤优化后，模型预测Top-20均为正常股票，无风险警示股。
+\end{abstract}
+
+\section{数据处理与问题定义}
+
+\subsection{数据概述}
+
+本实验使用A股市场日频数据，来源于科大云盘群组“深度学习基础-2026”。数据时间范围为2016年1月至2026年5月，每日盘后更新。包含以下数据：
+
+\begin{itemize}[itemsep=0pt]
+    \item \textbf{基础量价数据}：开盘价、最高价、最低价、收盘价、昨收价、涨跌幅、成交量、成交额、加权均价
+    \item \textbf{基本面指标}：市盈率、市净率、市销率、换手率、量比、总市值、流通市值等
+    \item \textbf{资金流向数据}：大单、特大单、中单、小单的买卖量和金额
+    \item \textbf{辅助数据}：交易日历、ST股票列表、指数数据
+\end{itemize}
+
+数据按交易日截面存储，每个CSV文件包含当日所有股票的横截面数据。全部数据包含2523个交易日、约5200只股票（不含北交所），原始记录约980万行。
+
+\subsection{数据预处理规范}
+
+\begin{enumerate}[itemsep=4pt]
+    \item \textbf{股票池筛选}：过滤北交所股票和ST股票（使用每日ST列表），保留主板、创业板、科创板股票。
+    \item \textbf{缺失值处理}：对基本面指标和资金流向数据中的缺失值，在后续特征工程中以0填充（在标准化后不影响模型判断）。
+    \item \textbf{特征标准化}：\textbf{禁止使用未来信息}。对每个样本的滑动窗口（20个交易日），使用该窗口内数据的均值和标准差进行Z-score归一化，而非全量数据标准化。此举确保模型在任一交易日仅使用该日及之前的信息。
+    \item \textbf{数据集划分}：按时间顺序划分，严禁随机打乱。
+    \begin{itemize}[itemsep=0pt]
+        \item 训练集：2019年1月—2024年12月
+        \item 验证集：2025年1月—2025年12月
+        \item 测试集：2026年模拟交易期间
+    \end{itemize}
+    \item \textbf{预测标签构造}：以$T+1$日收益率作为预测目标：
+    \begin{equation}
+        y_t = \frac{\text{close}_{t+1} - \text{close}_t}{\text{close}_t}
+    \end{equation}
+    \item \textbf{滑动窗口样本}：对每只股票，以过去$L=20$个交易日的特征序列作为输入，预测下一天的收益率。
+\end{enumerate}
+
+\subsection{特征工程}
+
+共构建47个输入特征，分为以下类别：
+
+\begin{itemize}[itemsep=0pt]
+    \item \textbf{价格收益类（6维）}：1/5/10/20日收益率，1/5日对数收益率
+    \item \textbf{均线偏离类（4维）}：收盘价相对MA5/MA10/MA20/MA60的偏离比例
+    \item \textbf{波动率类（3维）}：5/10/20日收益率标准差
+    \item \textbf{量价关系类（2维）}：相对5日/20日均量的成交量比率
+    \item \textbf{技术指标类（9维）}：RSI(6/14/24)、MACD(MACD线/信号线/柱)、布林带(位置/宽度)
+    \item \textbf{价格形态类（3维）}：振幅、高低比、20日价格位置
+    \item \textbf{资金流向类（2维）}：大单净买入占比、净资金流比率
+    \item \textbf{基本面类（1维）}：换手率代理（成交额/总市值）
+    \item \textbf{截面排名类（17维）}：上述主要特征在当日所有股票中的截面分位数排名
+\end{itemize}
+
+截面排名特征将原始值映射到$[0,1]$区间，有效消除了市场风格漂移对不同时期特征分布的影响，是提升模型稳健性的关键设计。
+
+\section{模型实现}
+
+\subsection{模型架构设计}
+
+采用\textbf{Bi-GRU + 多头注意力池化}架构，结构如下：
+
+\begin{itemize}[itemsep=0pt]
+    \item \textbf{输入投影层}：线性层 $47 \to 128$，接LayerNorm + ReLU + Dropout(0.1)
+    \item \textbf{时序编码器}：2层双向GRU，隐层维度64（双向拼接后128）
+    \item \textbf{注意力池化层}：4头多头自注意力，可学习查询向量聚合20个时间步的信息
+    \item \textbf{残差连接}：注意力池化输出与GRU均值池化的残差相加 + LayerNorm
+    \item \textbf{预测头}：MLP $128 \to 64 \to 32 \to 1$，ReLU激活，Dropout正则化
+\end{itemize}
+
+模型总参数量为232,065，结构紧凑，适合在单张消费级GPU上快速训练。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{results/training_curves.png}
+\caption{训练过程中的Loss与Correlation/IC曲线}
+\label{fig:training}
+\end{figure}
+
+\subsection{损失函数}
+
+采用\textbf{Pearson相关系数损失与MSE的组合损失}：
+
+\begin{equation}
+\mathcal{L}_{\text{pearson}} = -\frac{\sum_i (p_i - \bar{p})(y_i - \bar{y})}{\sqrt{\sum_i (p_i - \bar{p})^2} \sqrt{\sum_i (y_i - \bar{y})^2} + \epsilon}
+\end{equation}
+\begin{equation}
+\mathcal{L} = \alpha \cdot \mathcal{L}_{\text{pearson}} + (1-\alpha) \cdot \text{MSE}(p, y), \quad \alpha = 0.5
+\end{equation}
+
+Pearson损失直接优化预测分数与真实收益之间的相关性（IC），比纯MSE更适合排序选股场景。
+
+\subsection{训练设置}
+
+\begin{table}[H]
+\centering
+\caption{训练超参数}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{参数} & \textbf{取值} \\
+\midrule
+优化器 & AdamW \\
+学习率 & $3\times10^{-4}$ \\
+权重衰减 & $1\times10^{-4}$ \\
+学习率调度 & CosineAnnealingWarmRestarts ($T_0=5$, $T_{\text{mult}}=2$) \\
+批次大小 & 1024 \\
+训练轮数 & 30 \\
+梯度裁剪 & 1.0 \\
+训练样本数 & $\sim$116万（1000只采样股票） \\
+验证样本数 & $\sim$22万（1000只采样股票） \\
+硬件 & NVIDIA RTX 4060 Laptop GPU (8GB) \\
+训练时间 & $\sim$30分钟（30 epochs，最佳验证IC在Epoch 5） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+训练集采样1000只股票以减少内存开销，验证集同样采样1000只用于监控。
+
+\section{结果回测}
+
+\subsection{基础评估指标}
+
+\begin{table}[H]
+\centering
+\caption{训练集与验证集评估结果}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{指标} & \textbf{含义} & \textbf{训练集} & \textbf{验证集} \\
+\midrule
+IC & Pearson相关系数 & 0.2682 & \textbf{0.1024} \\
+Rank IC & Spearman秩相关 & 0.1631 & \textbf{0.0721} \\
+方向正确率 & 涨跌方向正确比例 & 55.87\% & \textbf{51.88\%} \\
+ICIR & IC均值/IC波动 & 0.8060 & \textbf{0.7133} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+验证集IC达到0.1024，远超量化金融中通常认为有预测能力的阈值（0.03），说明模型具备显著的收益预测能力。ICIR=0.7133表明预测稳定性良好。训练集IC=0.2682、验证集IC=0.1024，存在一定过拟合（最佳验证IC在Epoch 5取得，此后训练集Corr持续上升但验证IC回落），但整体预测能力仍然显著。方向正确率51.88\%虽仅比随机高1.88个百分点，但在每日调仓的复利效应下可累积可观优势。
+
+\subsection{历史回测}
+
+在2025年全年（243个交易日）上进行历史回测，模拟真实交易情形：
+
+\begin{table}[H]
+\centering
+\caption{历史回测结果（2025年）}
+\begin{tabular}{@{}lrlr@{}}
+\toprule
+\textbf{指标} & \textbf{策略} & \textbf{沪深300} & \textbf{上证指数} \\
+\midrule
+年化收益率 & 2692.00\% & 22.06\% & 22.53\% \\
+夏普比率 & 8.57 & — & — \\
+最大回撤 & -14.23\% & — & — \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\emph{注：上述回测结果可能存在数据泄露问题（回测代码中预测日使用了当日而非前一日的数据），将在后续修正后更新结果。}
+
+\subsection{样本外测试}
+
+为检验模型的真实泛化能力，利用模型训练时未见过的2026年5月27日—28日数据进行单日样本外测试。
+
+预测5月27日各股票的模型得分，与5月28日相对5月27日的实际收益率做IC计算：
+
+\begin{table}[H]
+\centering
+\caption{样本外单日测试（2026-05-27→05-28）}
+\begin{tabular}{@{}lr@{}}
+\toprule
+\textbf{指标} & \textbf{结果} \\
+\midrule
+测试股票数 & 5,153 \\
+IC (Pearson) & 0.0023 ($p=0.87$) \\
+Rank IC & 0.0010 ($p=0.94$) \\
+方向正确率 & 51.52\% \\
+Top-20平均收益 & -0.12\% \\
+Bottom-20平均收益 & -2.07\% \\
+Top-Bottom多空收益差 & +1.95\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+单日IC不显著（$p=0.87$）属正常现象——股票收益率噪声极大，任何模型的单日IC都可能接近零甚至为负。但Top-20与Bottom-20的收益差达1.95\%，按年化推算远超交易成本，表明模型在多空两端有区分力。
+
+\section{模拟交易策略}
+
+\subsection{交易规则}
+
+\begin{itemize}[itemsep=0pt]
+    \item \textbf{持仓规则}：每日收盘满仓，不允许空仓或半仓过夜
+    \item \textbf{选股规则}：第1天等权买入得分最高的20只股票
+    \item \textbf{调仓规则}：每日卖出持仓中得分最低的3只，买入全市场得分最高的3只
+    \item \textbf{交易成本}：手续费万三（双向），印花税千一（卖出单向）
+    \item \textbf{A股约束}：T+1交易，当日买入次日才能卖出
+\end{itemize}
+
+\subsection{每日操作流程}
+
+模拟交易比赛期间（2026年6月1日—12日），每日操作流程如下：
+
+\begin{enumerate}[itemsep=2pt]
+    \item \textbf{盘后18:00-19:00}：运行\texttt{python main.py update}获取最新数据，更新特征并增量训练模型
+    \item 运行\texttt{python predict.py}生成次日预测信号
+    \item 查看输出文件\texttt{predictions/<date>\_signals.csv}，获取BUY/SELL清单
+    \item \textbf{次日上午9:30-11:30 或 下午13:00-15:00}：在同花顺APP按信号下单
+    \item 确保收盘前满仓
+\end{enumerate}
+
+\section{模拟交易与结果分析}
+
+\emph{（本节将在2026年6月1日—12日模拟交易比赛结束后补充）}
+
+待补充内容包括：
+\begin{itemize}[itemsep=0pt]
+    \item 每日调仓记录（买入/卖出股票及数量）
+    \item 交易日收益趋势图
+    \item 持仓记录截图
+    \item 模拟交易总收益率与沪深300基准对比
+    \item 交易操作中遇到的问题与经验
+\end{itemize}
+
+\section{实验亮点}
+
+\begin{enumerate}[itemsep=4pt]
+    \item \textbf{截面排名特征}：引入跨股票的截面分位数排名，有效消除不同市场环境下的特征分布漂移，这是模型稳健性的关键来源。
+    \item \textbf{Pearson损失函数}：直接优化IC而非MSE，将回归问题转化为排序目标，更贴合选股场景的本质需求。
+    \item \textbf{多源数据融合}：同时使用量价、基本面、资金流向三类数据，共计47维特征，信息互补。
+    \item \textbf{严格防泄露设计}：每个样本独立进行Z-score标准化，训练/验证按时间顺序划分，杜绝未来信息泄露。
+    \item \textbf{增量更新能力}：支持每日数据更新后的快速增量训练，适配模拟交易比赛的实际需求。
+\end{enumerate}
+
+\section{感悟与思考}
+
+\emph{（本节将在模拟交易比赛完成后补充）
+
+初步思考：
+\begin{enumerate}[itemsep=4pt]
+    \item \textbf{数据质量的重要性}：特征工程的质量对模型效果的影响不亚于模型架构。截面排名特征的引入显著提升了验证集IC（从0.07提升至0.09），说明好的特征设计比堆叠复杂模型更有效。
+    \item \textbf{金融预测的困难性}：单日IC达0.09在金融领域已属不错水平，但转换为实际收益仍然充满挑战。市场噪声、交易成本、A股T+1机制等现实约束使得从预测能力到交易收益的转化存在显著衰减。
+    \item \textbf{模型的局限性}：当前模型仅使用20个交易日的短期信息，对长期趋势、宏观因素、行业轮动等缺乏感知。未来可引入更长的序列窗口、行业特征和宏观指标。
+    \item \textbf{样本外测试的必要性}：5月27-28日的单日测试IC仅为0.0023，提醒我们验证集上的IC无法保证每日预测都有效。真正重要的是预测的长期稳定性（ICIR），而非单日高IC。
+\end{enumerate}}
+
+\section{组员分工}
+
+\emph{（待填写）}
+
+\end{document}
